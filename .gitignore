@@ -1,0 +1,5 @@
+# Local configuration with real paths - never commit
+config.local.json
+
+# Runtime logs
+logs/

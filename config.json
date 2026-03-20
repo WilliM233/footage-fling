@@ -1,0 +1,13 @@
+{
+  "sourcePath": "C:\\Recordings",
+  "destinationPath": "D:\\NAS\\Recordings",
+  "destinationUNC": "\\\\NAS-SERVER\\share\\Recordings",
+  "filePatterns": ["*.mp4", "*.mkv", "*.avi", "*.mov", "*.ts"],
+  "minAgeMinutes": 10,
+  "robocopyRetries": 5,
+  "robocopyWaitSeconds": 30,
+  "verifyChecksum": true,
+  "checksumAlgorithm": "MD5",
+  "logRetentionDays": 90,
+  "preserveFolderStructure": true
+}
