@@ -166,35 +166,24 @@ function Copy-WithRobocopy {
     $relativeDir = Split-Path $relativePath -Parent
     $destDir = Join-Path $DestRoot $relativeDir
 
-    $robocopyArgs = @(
-        $sourceDir
-        $destDir
-        $File.Name
-        '/Z'                          # Restartable mode
-        '/J'                          # Unbuffered I/O
-        "/R:$Retries"
-        "/W:$WaitSeconds"
-        '/NP'                         # No per-file % (we track progress ourselves)
-        '/NDL'                        # No directory list
-        "/LOG+:$RobocopyLogPath"
-    )
+    # Build argument string with proper quoting for paths with spaces
+    $robocopyArgStr = "`"$sourceDir`" `"$destDir`" `"$($File.Name)`"" +
+        " /Z /J /R:$Retries /W:$WaitSeconds /NP /NDL `"/LOG+:$RobocopyLogPath`""
 
-    Write-Log "Robocopy: robocopy $($robocopyArgs -join ' ')"
+    Write-Log "Robocopy: robocopy $robocopyArgStr"
 
     $destFile = Join-Path $destDir $File.Name
     $totalBytes = $File.Length
     $totalGB = [math]::Round($totalBytes / 1GB, 2)
     $copyStart = Get-Date
 
-    # Run robocopy as a background job so we can poll destination file size
-    $job = Start-Job -ScriptBlock {
-        param($args)
-        & robocopy @args
-        return $LASTEXITCODE
-    } -ArgumentList (,$robocopyArgs)
+    # Run robocopy as a separate process so we can poll destination file size
+    $proc = Start-Process -FilePath 'robocopy' `
+        -ArgumentList $robocopyArgStr `
+        -NoNewWindow -PassThru
 
-    # Poll progress until the job completes
-    while ($job.State -eq 'Running') {
+    # Poll progress until the process completes
+    while (-not $proc.HasExited) {
         Start-Sleep -Milliseconds 2000
         try {
             if (Test-Path $destFile) {
@@ -223,10 +212,7 @@ function Copy-WithRobocopy {
 
     Write-Progress -Id 1 -ParentId 0 -Activity "Flinging: $($File.Name)" -Completed
 
-    # Collect the job result
-    $jobResult = Receive-Job -Job $job
-    $exitCode = $jobResult[-1]  # Last output is the exit code
-    Remove-Job -Job $job -Force
+    $exitCode = $proc.ExitCode
 
     # Log transfer stats
     $elapsed = (Get-Date) - $copyStart
