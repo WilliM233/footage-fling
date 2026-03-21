@@ -166,24 +166,37 @@ function Copy-WithRobocopy {
     $relativeDir = Split-Path $relativePath -Parent
     $destDir = Join-Path $DestRoot $relativeDir
 
-    # Build argument string with proper quoting for paths with spaces
-    $robocopyArgStr = "`"$sourceDir`" `"$destDir`" `"$($File.Name)`"" +
-        " /Z /J /R:$Retries /W:$WaitSeconds /NP /NDL `"/LOG+:$RobocopyLogPath`""
+    $robocopyArgs = @(
+        $sourceDir
+        $destDir
+        $File.Name
+        '/Z'
+        '/J'
+        "/R:$Retries"
+        "/W:$WaitSeconds"
+        '/NP'
+        '/NDL'
+        "/LOG+:$RobocopyLogPath"
+    )
 
-    Write-Log "Robocopy: robocopy $robocopyArgStr"
+    Write-Log "Robocopy: robocopy $(($robocopyArgs | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } }) -join ' ')"
 
     $destFile = Join-Path $destDir $File.Name
     $totalBytes = $File.Length
     $totalGB = [math]::Round($totalBytes / 1GB, 2)
     $copyStart = Get-Date
 
-    # Run robocopy as a separate process so we can poll destination file size
-    $proc = Start-Process -FilePath 'robocopy' `
-        -ArgumentList $robocopyArgStr `
-        -NoNewWindow -PassThru
+    # Run robocopy in a PowerShell runspace (preserves array args unlike Start-Job)
+    $runspace = [PowerShell]::Create()
+    $null = $runspace.AddScript({
+        param([string[]]$rcArgs)
+        & robocopy @rcArgs
+        return $LASTEXITCODE
+    }).AddArgument($robocopyArgs)
+    $handle = $runspace.BeginInvoke()
 
-    # Poll progress until the process completes
-    while (-not $proc.HasExited) {
+    # Poll progress until the runspace completes
+    while (-not $handle.IsCompleted) {
         Start-Sleep -Milliseconds 2000
         try {
             if (Test-Path $destFile) {
@@ -212,7 +225,10 @@ function Copy-WithRobocopy {
 
     Write-Progress -Id 1 -ParentId 0 -Activity "Flinging: $($File.Name)" -Completed
 
-    $exitCode = $proc.ExitCode
+    # Collect result and clean up
+    $result = $runspace.EndInvoke($handle)
+    $exitCode = $result[-1]
+    $runspace.Dispose()
 
     # Log transfer stats
     $elapsed = (Get-Date) - $copyStart
