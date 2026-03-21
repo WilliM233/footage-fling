@@ -167,32 +167,31 @@ function Copy-WithRobocopy {
     $destDir = Join-Path $DestRoot $relativeDir
 
     $robocopyArgs = @(
-        "`"$sourceDir`""
-        "`"$destDir`""
-        "`"$($File.Name)`""
+        $sourceDir
+        $destDir
+        $File.Name
         '/Z'                          # Restartable mode
         '/J'                          # Unbuffered I/O
         "/R:$Retries"
         "/W:$WaitSeconds"
         '/NP'                         # No progress percentage
         '/NDL'                        # No directory list
-        "/LOG+:`"$RobocopyLogPath`""
+        "/LOG+:$RobocopyLogPath"
         '/TEE'
     )
 
-    $argString = $robocopyArgs -join ' '
-    Write-Log "Robocopy: robocopy $argString"
+    Write-Log "Robocopy: robocopy $($robocopyArgs -join ' ')"
 
-    $process = Start-Process -FilePath 'robocopy' -ArgumentList $argString `
-        -Wait -PassThru -NoNewWindow
+    & robocopy @robocopyArgs
+    $exitCode = $LASTEXITCODE
 
     # Robocopy exit codes: 0-7 = success/info, 8+ = errors
-    if ($process.ExitCode -ge 8) {
-        Write-Log "Robocopy FAILED (exit $($process.ExitCode)) for: $($File.FullName)" -Level ERROR
+    if ($exitCode -ge 8) {
+        Write-Log "Robocopy FAILED (exit $exitCode) for: $($File.FullName)" -Level ERROR
         return $false
     }
 
-    Write-Log "Robocopy OK (exit $($process.ExitCode)) for: $($File.Name)"
+    Write-Log "Robocopy OK (exit $exitCode) for: $($File.Name)"
     return $true
 }
 
