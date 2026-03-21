@@ -174,16 +174,64 @@ function Copy-WithRobocopy {
         '/J'                          # Unbuffered I/O
         "/R:$Retries"
         "/W:$WaitSeconds"
-        '/NP'                         # No progress percentage
+        '/NP'                         # No per-file % (we track progress ourselves)
         '/NDL'                        # No directory list
         "/LOG+:$RobocopyLogPath"
-        '/TEE'
     )
 
     Write-Log "Robocopy: robocopy $($robocopyArgs -join ' ')"
 
-    & robocopy @robocopyArgs
-    $exitCode = $LASTEXITCODE
+    $destFile = Join-Path $destDir $File.Name
+    $totalBytes = $File.Length
+    $totalGB = [math]::Round($totalBytes / 1GB, 2)
+    $copyStart = Get-Date
+
+    # Run robocopy as a background job so we can poll destination file size
+    $job = Start-Job -ScriptBlock {
+        param($args)
+        & robocopy @args
+        return $LASTEXITCODE
+    } -ArgumentList (,$robocopyArgs)
+
+    # Poll progress until the job completes
+    while ($job.State -eq 'Running') {
+        Start-Sleep -Milliseconds 2000
+        try {
+            if (Test-Path $destFile) {
+                $copiedBytes = (Get-Item $destFile -ErrorAction SilentlyContinue).Length
+                $copiedGB = [math]::Round($copiedBytes / 1GB, 2)
+                $pct = [math]::Min(100, [math]::Floor(($copiedBytes / $totalBytes) * 100))
+                $elapsed = (Get-Date) - $copyStart
+                if ($copiedBytes -gt 0 -and $elapsed.TotalSeconds -gt 2) {
+                    $rate = $copiedBytes / $elapsed.TotalSeconds
+                    $rateMB = [math]::Round($rate / 1MB, 1)
+                    $remaining = ($totalBytes - $copiedBytes) / $rate
+                    $eta = [TimeSpan]::FromSeconds([math]::Max(0, $remaining))
+                    $status = "$copiedGB / $totalGB GB  |  $rateMB MB/s  |  ~$($eta.ToString('mm\:ss')) left"
+                } else {
+                    $status = "$copiedGB / $totalGB GB  |  Starting..."
+                }
+                Write-Progress -Id 1 -ParentId 0 `
+                    -Activity "Flinging: $($File.Name)" `
+                    -Status $status `
+                    -PercentComplete $pct
+            }
+        } catch {
+            # Non-critical: progress display failure shouldn't stop the copy
+        }
+    }
+
+    Write-Progress -Id 1 -ParentId 0 -Activity "Flinging: $($File.Name)" -Completed
+
+    # Collect the job result
+    $jobResult = Receive-Job -Job $job
+    $exitCode = $jobResult[-1]  # Last output is the exit code
+    Remove-Job -Job $job -Force
+
+    # Log transfer stats
+    $elapsed = (Get-Date) - $copyStart
+    $avgRate = [math]::Round(($totalBytes / 1MB) / [math]::Max(1, $elapsed.TotalSeconds), 1)
+    Write-Log "  Transfer took $($elapsed.ToString('mm\:ss')) at ~$avgRate MB/s avg"
 
     # Robocopy exit codes: 0-7 = success/info, 8+ = errors
     if ($exitCode -ge 8) {
@@ -300,12 +348,19 @@ function Invoke-FootageFling {
     $moved = 0
     $failed = 0
     $totalBytes = [long]0
+    $fileIndex = 0
 
     foreach ($file in $eligible) {
+        $fileIndex++
         $relativePath = $file.FullName.Substring($config.sourcePath.TrimEnd('\').Length)
         $fileSize = $file.Length
+        $fileSizeGB = [math]::Round($fileSize / 1GB, 2)
 
-        Write-Log "Flinging: $($file.Name) ($([math]::Round($fileSize / 1MB, 1)) MB)"
+        Write-Log "[$fileIndex/$($eligible.Count)] Flinging: $($file.Name) ($fileSizeGB GB)"
+        Write-Progress -Id 0 `
+            -Activity "footage-fling [$fileIndex/$($eligible.Count)]" `
+            -Status "$($file.Name) ($fileSizeGB GB)" `
+            -PercentComplete ([math]::Floor(($fileIndex - 1) / $eligible.Count * 100))
 
         $copyOk = Copy-WithRobocopy `
             -File $file `
@@ -347,6 +402,8 @@ function Invoke-FootageFling {
         $moved++
         $totalBytes += $fileSize
     }
+
+    Write-Progress -Id 0 -Activity 'footage-fling' -Completed
 
     # Clean up empty directories in source
     Get-ChildItem -Path $config.sourcePath -Directory -Recurse |
