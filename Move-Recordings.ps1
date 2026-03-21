@@ -179,56 +179,60 @@ function Copy-WithRobocopy {
         "/LOG+:$RobocopyLogPath"
     )
 
-    Write-Log "Robocopy: robocopy $(($robocopyArgs | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } }) -join ' ')"
+    Write-Log "Robocopy: robocopy `"$sourceDir`" `"$destDir`" `"$($File.Name)`" /Z /J /R:$Retries /W:$WaitSeconds /NP /NDL /LOG+:$RobocopyLogPath"
 
     $destFile = Join-Path $destDir $File.Name
     $totalBytes = $File.Length
     $totalGB = [math]::Round($totalBytes / 1GB, 2)
     $copyStart = Get-Date
 
-    # Run robocopy in a PowerShell runspace (preserves array args unlike Start-Job)
-    $runspace = [PowerShell]::Create()
-    $null = $runspace.AddScript({
-        param([string[]]$rcArgs)
-        & robocopy @rcArgs
-        return $LASTEXITCODE
-    }).AddArgument($robocopyArgs)
-    $handle = $runspace.BeginInvoke()
-
-    # Poll progress until the runspace completes
-    while (-not $handle.IsCompleted) {
-        Start-Sleep -Milliseconds 2000
+    # Background timer that polls dest file size and updates progress bar
+    $progressTimer = New-Object System.Timers.Timer
+    $progressTimer.Interval = 2000
+    $progressTimer.AutoReset = $true
+    # Share state via synchronized hashtable (thread-safe)
+    $progressState = [hashtable]::Synchronized(@{
+        DestFile   = $destFile
+        TotalBytes = $totalBytes
+        TotalGB    = $totalGB
+        FileName   = $File.Name
+        StartTime  = $copyStart
+    })
+    $null = Register-ObjectEvent -InputObject $progressTimer -EventName Elapsed -Action {
         try {
-            if (Test-Path $destFile) {
-                $copiedBytes = (Get-Item $destFile -ErrorAction SilentlyContinue).Length
-                $copiedGB = [math]::Round($copiedBytes / 1GB, 2)
-                $pct = [math]::Min(100, [math]::Floor(($copiedBytes / $totalBytes) * 100))
-                $elapsed = (Get-Date) - $copyStart
-                if ($copiedBytes -gt 0 -and $elapsed.TotalSeconds -gt 2) {
-                    $rate = $copiedBytes / $elapsed.TotalSeconds
+            $s = $Event.MessageData
+            if (Test-Path $s.DestFile) {
+                $copied = (Get-Item $s.DestFile -ErrorAction SilentlyContinue).Length
+                $copiedGB = [math]::Round($copied / 1GB, 2)
+                $pct = [math]::Min(99, [math]::Floor(($copied / $s.TotalBytes) * 100))
+                $elapsed = (Get-Date) - $s.StartTime
+                if ($copied -gt 0 -and $elapsed.TotalSeconds -gt 2) {
+                    $rate = $copied / $elapsed.TotalSeconds
                     $rateMB = [math]::Round($rate / 1MB, 1)
-                    $remaining = ($totalBytes - $copiedBytes) / $rate
+                    $remaining = ($s.TotalBytes - $copied) / $rate
                     $eta = [TimeSpan]::FromSeconds([math]::Max(0, $remaining))
-                    $status = "$copiedGB / $totalGB GB  |  $rateMB MB/s  |  ~$($eta.ToString('mm\:ss')) left"
+                    $msg = "$copiedGB / $($s.TotalGB) GB  |  $rateMB MB/s  |  ~$($eta.ToString('mm\:ss')) left"
                 } else {
-                    $status = "$copiedGB / $totalGB GB  |  Starting..."
+                    $msg = "$copiedGB / $($s.TotalGB) GB  |  Starting..."
                 }
                 Write-Progress -Id 1 -ParentId 0 `
-                    -Activity "Flinging: $($File.Name)" `
-                    -Status $status `
-                    -PercentComplete $pct
+                    -Activity "Flinging: $($s.FileName)" `
+                    -Status $msg -PercentComplete $pct
             }
-        } catch {
-            # Non-critical: progress display failure shouldn't stop the copy
-        }
-    }
+        } catch { }
+    } -MessageData $progressState
+    $progressTimer.Start()
 
+    # Run robocopy synchronously — splatting works perfectly in the same process
+    & robocopy @robocopyArgs
+    $exitCode = $LASTEXITCODE
+
+    # Stop progress polling
+    $progressTimer.Stop()
+    $progressTimer.Dispose()
+    Get-EventSubscriber | Where-Object SourceObject -eq $progressTimer |
+        Unregister-Event -ErrorAction SilentlyContinue
     Write-Progress -Id 1 -ParentId 0 -Activity "Flinging: $($File.Name)" -Completed
-
-    # Collect result and clean up
-    $result = $runspace.EndInvoke($handle)
-    $exitCode = $result[-1]
-    $runspace.Dispose()
 
     # Log transfer stats
     $elapsed = (Get-Date) - $copyStart
